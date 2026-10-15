@@ -114,6 +114,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { assertNoSecretWrite } from "./secret-write-guard.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -2835,6 +2836,10 @@ export function issueThreadInteractionService(
       },
     ) => {
       const payload = connectionIntentPayloadSchema.parse(input.payload);
+      // Refuse a secret before it is persisted. The generated title and summary
+      // are built from this payload, so scanning the payload covers all three
+      // stored columns.
+      await assertNoSecretWrite(db, [payload]);
       const sameSavedSetup = (candidate: typeof payload) =>
         candidate.savedSetup?.endpointId === payload.savedSetup?.endpointId
         && candidate.savedSetup?.connectionId === payload.savedSetup?.connectionId
@@ -3631,6 +3636,11 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      // Refuse a secret before it is persisted. `create` is the single choke
+      // point every issue-thread interaction kind passes through, so one guard
+      // here covers the whole surface (questions, confirmations, verdicts,
+      // checkbox prompts and task suggestions alike).
+      await assertNoSecretWrite(db, [data.title, data.summary, data.payload]);
       const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
         ? [data.payload] : data.kind === "request_item_verdicts"
           ? data.payload.items.filter(item => item.qualityReview) : [];
@@ -4209,6 +4219,9 @@ export function issueThreadInteractionService(
       mutationOptions: InteractionResolutionMutationOptions = {},
     ): Promise<ResolvedInteractionResult> => {
       const data = acceptIssueThreadInteractionSchema.parse(input);
+      // A resolution persists its input (answers, reasons, verdict notes) on the
+      // interaction row, so refuse a secret in it as `create` does.
+      await assertNoSecretWrite(db, [data]);
       const current = await getPendingInteractionForResolution({
         issue,
         interactionId,
@@ -4524,6 +4537,9 @@ export function issueThreadInteractionService(
       mutationOptions: InteractionResolutionMutationOptions = {},
     ) => {
       const data = rejectIssueThreadInteractionSchema.parse(input);
+      // A resolution persists its input (answers, reasons, verdict notes) on the
+      // interaction row, so refuse a secret in it as `create` does.
+      await assertNoSecretWrite(db, [data]);
       const current = await getPendingInteractionForResolution({
         issue,
         interactionId,
@@ -4567,6 +4583,9 @@ export function issueThreadInteractionService(
     }> => {
       assertIssueOpenForInteractionResolution(issue);
       const data = submitIssueThreadInteractionVerdictsSchema.parse(input);
+      // A resolution persists its input (answers, reasons, verdict notes) on the
+      // interaction row, so refuse a secret in it as `create` does.
+      await assertNoSecretWrite(db, [data]);
       const submission = await db.transaction(async (tx) => {
         await mutationOptions.beforeResolveInTransaction?.(tx);
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor);
@@ -5445,6 +5464,9 @@ export function issueThreadInteractionService(
       actor: InteractionActor,
       mutationOptions: InteractionResolutionMutationOptions = {},
     ) => {
+      // A resolution persists its input (answers, reasons, verdict notes) on the
+      // interaction row, so refuse a secret in it as `create` does.
+      await assertNoSecretWrite(db, [input]);
       const current = await db
         .select()
         .from(issueThreadInteractions)
@@ -5612,6 +5634,9 @@ export function issueThreadInteractionService(
     ) => {
       assertIssueOpenForInteractionResolution(issue);
       const data = skipIssueThreadInteractionSchema.parse(input);
+      // A resolution persists its input (answers, reasons, verdict notes) on the
+      // interaction row, so refuse a secret in it as `create` does.
+      await assertNoSecretWrite(db, [data]);
       const current = await db
         .select()
         .from(issueThreadInteractions)
