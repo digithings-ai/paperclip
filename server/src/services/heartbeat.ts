@@ -362,8 +362,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { conflict, HttpError, notFound } from "../errors.js";
-
+import { conflict, HttpError, notFound, SecretDetectedError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
 
