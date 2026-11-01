@@ -1701,6 +1701,129 @@ async function listSelectedChatPresentationAttachments(
  *  2. `run_log_comment_post` — an overlapping run log contains the explicit
  *     `comment id: {id}` post marker (lossless: the run recorded posting it).
  */
+export type IssueCommentRunAttributionQueryInput = {
+  companyId: string;
+  issueId: string;
+  minCommentCreatedAt: string;
+  maxCommentCreatedAt: string;
+  ownRunIds: readonly string[];
+};
+
+/**
+ * Build the query that finds the heartbeat runs which may have authored the
+ * comments of one issue.
+ *
+ * The match tests are a union of three branches:
+ *
+ *   1. the run carries the issue in its context snapshot,
+ *   2. the run wrote an activity log row for the issue,
+ *   3. a comment names the run directly.
+ *
+ * The first two branches use the `heartbeat_runs_company_ctx_issue_created_idx`
+ * and `activity_log_entity_type_id_idx` indexes. The old form combined the
+ * tests with `OR`, which no index could serve, so the query scanned every run
+ * row. On a busy board that scan held a connection for minutes and starved the
+ * pool.
+ */
+export function buildIssueCommentRunAttributionQuery(
+  input: IssueCommentRunAttributionQueryInput,
+): SQL {
+  const {
+    companyId,
+    issueId,
+    minCommentCreatedAt,
+    maxCommentCreatedAt,
+    ownRunIds,
+  } = input;
+
+  const contextSnapshotBranch = sql`
+    SELECT ctx."id" AS "id"
+    FROM "heartbeat_runs" ctx
+    WHERE ctx."company_id" = ${companyId}
+      AND (ctx."context_snapshot" ->> 'issueId') = ${issueId}
+      AND coalesce(ctx."finished_at", ctx."created_at") >= ${minCommentCreatedAt}::timestamptz
+      AND coalesce(ctx."started_at", ctx."created_at") <= ${maxCommentCreatedAt}::timestamptz
+  `;
+
+  const activityLogBranch = sql`
+    SELECT act."run_id" AS "id"
+    FROM "activity_log" act
+    JOIN "heartbeat_runs" linked ON linked."id" = act."run_id"
+    WHERE act."company_id" = ${companyId}
+      AND act."entity_type" = 'issue'
+      AND act."entity_id" = ${issueId}
+      AND linked."company_id" = ${companyId}
+      AND coalesce(linked."finished_at", linked."created_at") >= ${minCommentCreatedAt}::timestamptz
+      AND coalesce(linked."started_at", linked."created_at") <= ${maxCommentCreatedAt}::timestamptz
+  `;
+
+  const ownRunBranch =
+    ownRunIds.length > 0
+      ? sql`
+          SELECT own."id" AS "id"
+          FROM "heartbeat_runs" own
+          WHERE own."company_id" = ${companyId}
+            AND own."id" IN (${sql.join(
+              ownRunIds.map((runId) => sql`${runId}`),
+              sql`, `,
+            )})
+        `
+      : null;
+
+  const branches = [contextSnapshotBranch, activityLogBranch, ownRunBranch].filter(
+    (branch): branch is SQL => branch !== null,
+  );
+
+  return sql`
+    SELECT
+      run."id",
+      run."agent_id",
+      run."created_at",
+      run."started_at",
+      run."finished_at",
+      run."log_store",
+      run."log_ref",
+      run."log_bytes"
+    FROM "heartbeat_runs" run
+    WHERE run."company_id" = ${companyId}
+      AND run."id" IN (
+        SELECT matched."id"
+        FROM (
+          ${sql.join(branches, sql` UNION `)}
+        ) AS matched
+      )
+    ORDER BY run."created_at" DESC
+  `;
+}
+
+/**
+ * The raw row shape of `buildIssueCommentRunAttributionQuery`. A `bigint`
+ * column arrives as text, so `log_bytes` needs a conversion.
+ */
+export type IssueCommentRunAttributionRow = {
+  id: string;
+  agent_id: string;
+  created_at: Date | string;
+  started_at: Date | string | null;
+  finished_at: Date | string | null;
+  log_store: string | null;
+  log_ref: string | null;
+  log_bytes: string | number | null;
+};
+
+export function mapIssueCommentRunAttributionRow(row: IssueCommentRunAttributionRow) {
+  return {
+    runId: row.id,
+    agentId: row.agent_id,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    logStore: row.log_store,
+    logRef: row.log_ref,
+    logBytes: row.log_bytes === null ? null : Number(row.log_bytes),
+  };
+}
+
 export function deriveIssueCommentRunLogAttribution(
   comments: readonly IssueCommentRunLogAttributionCandidate[],
   runs: readonly IssueCommentRunLogAttributionRun[],
@@ -2534,6 +2657,53 @@ export async function heartbeatRunIsTerminalOrMissing(
 }
 
 /**
+ * The native phase that says the native coordinator gave up on a run. After
+ * this phase no copy-back comes for that run.
+ */
+const NATIVE_RUN_PHASE_TERMINAL_FAILURE = "terminal_failure";
+
+/**
+ * Whether a heartbeat run can still write or complete a `workspace_finalize`
+ * row for its execution workspace. A gate that waits for that sync-back must
+ * keep waiting while this is true.
+ *
+ * - A missing run can make no progress at all → false.
+ * - A run that is not over yet (`queued`, `running`, `scheduled_retry`) can
+ *   still reach its sync-back → true.
+ * - A legacy run that reached a terminal state can make no progress: the
+ *   legacy runtime writes its own `workspace_finalize` row, and a row that
+ *   lands after a third party ended the run records a failed sync-back, not a
+ *   successful copy-back → false.
+ * - A native run can still owe a copy-back after it ended. The durable native
+ *   coordinator owns that copy-back and resumes it for a run that already
+ *   ended (`native-finalization-reconciler.ts` selects native runs without a
+ *   status filter). The coordinator gives up with the phase
+ *   `terminal_failure`, and then no copy-back comes → true while the
+ *   coordinator is still alive, false after it gave up.
+ */
+export async function heartbeatRunCanStillFinalize(
+  dbOrTx: Pick<Db, "select">,
+  runId: string,
+): Promise<boolean> {
+  const run = await dbOrTx
+    .select({
+      status: heartbeatRuns.status,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      nativePhase: heartbeatRuns.nativePhase,
+    })
+    .from(heartbeatRuns)
+    .where(eq(heartbeatRuns.id, runId))
+    .then(
+      (rows: Array<{ status: string; runtimeMode: string; nativePhase: string | null }>) =>
+        rows[0] ?? null,
+    );
+  if (!run) return false;
+  if (!TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return true;
+  if (run.runtimeMode !== "native") return false;
+  return run.nativePhase !== NATIVE_RUN_PHASE_TERMINAL_FAILURE;
+}
+
+/**
  * Returns whether a specific run's sync-back on a specific execution workspace
  * has settled — i.e. the accept/review gates that guard against a still-in-flight
  * worktree sync no longer need to block on this run.
@@ -2541,17 +2711,22 @@ export async function heartbeatRunIsTerminalOrMissing(
  * Semantics:
  * - No operations recorded → settled. The run never touched the workspace state
  *   the gates protect.
- * - Earlier phases recorded but no `workspace_finalize` yet → NOT settled. The
- *   sync-back hasn't been attempted; the gate should wait for it.
+ * - Earlier phases recorded but no `workspace_finalize` yet → NOT settled while the
+ *   owning run can still reach the sync-back: the sync-back hasn't been attempted,
+ *   so the gate should wait for it. Once the owning run can make no further
+ *   progress (it ended, or it no longer exists) the sync-back can never happen,
+ *   so the run counts as settled and the gate stops waiting on it. A native run
+ *   whose coordinator is still alive keeps blocking: that coordinator can still
+ *   run the copy-back for a run that already ended.
  * - Latest `workspace_finalize` reached a terminal status (`succeeded`, `failed`,
  *   or `skipped`) → settled. A finalize that ran and finished is done even if it
  *   failed: it will not retry within this run, so continuing to block would wedge
  *   the gate forever — a failed sync-back must not permanently block a
  *   confirmation accept behind a misleading "still syncing" error.
- * - Latest `workspace_finalize` is still `running` → in flight, so NOT settled —
- *   unless the owning run has itself ended, in which case the `running` record is
- *   stale (the process died mid-finalize) and we treat it as settled rather than
- *   wait on a run that can never make progress.
+ * - Latest `workspace_finalize` is still `running` → in flight, so NOT settled
+ *   while the owning run can still complete it. A `running` record left behind by
+ *   a run that can make no further progress is stale, and we treat it as settled
+ *   rather than wait on a run that can never make progress.
  */
 export async function runWorkspaceIsFinalized(
   dbOrTx: Pick<Db, "select">,
@@ -2584,15 +2759,21 @@ export async function runWorkspaceIsFinalized(
   }
 
   // The run touched the workspace but hasn't reached the sync-back phase yet.
-  if (!latestFinalize) return false;
+  // That is in flight only while the owning run can still reach the sync-back: a
+  // legacy run that already ended (or that no longer exists) will never reach it,
+  // so the gate must stop waiting on it instead of blocking the accept for good.
+  // A native run whose coordinator is still alive keeps blocking: that
+  // coordinator can still run the copy-back for a run that already ended.
+  if (!latestFinalize) return !(await heartbeatRunCanStillFinalize(dbOrTx, runId));
 
   // A finalize that reached any terminal status is settled — including `failed`
   // and `skipped`. It will not retry within this run, so gates must stop waiting.
   if (latestFinalize.status !== "running") return true;
 
-  // Finalize is still marked `running`. It is only genuinely in flight while the
-  // owning run is alive; a `running` record left behind by an ended run is stale.
-  return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
+  // Finalize is still marked `running`. It is in flight while the owning run can
+  // still complete it. A `running` record left behind by a run that can make no
+  // further progress is stale.
+  return !(await heartbeatRunCanStillFinalize(dbOrTx, runId));
 }
 
 async function listIssueDependencyReadinessMap(
@@ -7003,44 +7184,23 @@ export function issueService(db: Db) {
       ),
     ];
 
-    const runs = await db
-      .select({
-        runId: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        createdAt: heartbeatRuns.createdAt,
-        startedAt: heartbeatRuns.startedAt,
-        finishedAt: heartbeatRuns.finishedAt,
-        logStore: heartbeatRuns.logStore,
-        logRef: heartbeatRuns.logRef,
-        logBytes: heartbeatRuns.logBytes,
-      })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          or(
-            and(
-              or(
-                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-                sql`exists (
-                  select 1
-                  from ${activityLog}
-                  where ${activityLog.companyId} = ${companyId}
-                    and ${activityLog.entityType} = 'issue'
-                    and ${activityLog.entityId} = ${issueId}
-                    and ${activityLog.runId} = ${heartbeatRuns.id}
-                )`,
-              ),
-              sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) >= ${minCommentCreatedAt}::timestamptz`,
-              sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${maxCommentCreatedAt}::timestamptz`,
-            ),
-            ownRunIds.length > 0
-              ? inArray(heartbeatRuns.id, ownRunIds)
-              : sql`false`,
-          ),
-        ),
-      )
-      .orderBy(desc(heartbeatRuns.createdAt));
+    // The match tests used to be one `OR` predicate. That form could not use an
+    // index, so every issue in a board listing scanned the whole
+    // `heartbeat_runs` table. The scan held a database connection for minutes
+    // and the connection pool ran dry, so clients waited for an answer that
+    // never came. The branches are now a union of index-backed lookups.
+    const rawRuns = Array.from(
+      await db.execute(
+        buildIssueCommentRunAttributionQuery({
+          companyId,
+          issueId,
+          minCommentCreatedAt,
+          maxCommentCreatedAt,
+          ownRunIds,
+        }),
+      ),
+    ) as IssueCommentRunAttributionRow[];
+    const runs = rawRuns.map(mapIssueCommentRunAttributionRow);
 
     if (runs.length === 0) return comments;
 
@@ -12281,8 +12441,27 @@ export function issueService(db: Db) {
         const [run] = await dbOrTx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, actor.runId));
         const [current] = await dbOrTx.select().from(issues).where(eq(issues.id, issueId));
         if (run?.status === "cancelled") throw conflict("This conversation turn was cancelled; it cannot post a reply");
-        if (run?.contextSnapshot?.conversationSessionGeneration !== current.conversationSessionGeneration) {
-          throw conflict("Conversation session changed; this reply belongs to an earlier session");
+        // A run that belongs to another task and carries no conversation
+        // marker is not a reply in this session. It posts a notice: the
+        // comment belongs to the posting agent, it does not settle the turn,
+        // and it does not speak as the conversation agent. Refusing it would
+        // block the notice. Every other run keeps the session rule: a reply
+        // has to match the generation of the conversation it belongs to, and a
+        // turn of another conversation cannot post here at all.
+        const context = run?.contextSnapshot ?? {};
+        const runIssueId = typeof context.issueId === "string" ? context.issueId : null;
+        const runIsConversationTurn =
+          context.conversationMode === true ||
+          typeof context.conversationSessionGeneration === "number";
+        const noticeFromAnotherTask =
+          !runIsConversationTurn && runIssueId !== null && runIssueId !== issueId;
+        if (!noticeFromAnotherTask) {
+          if (runIsConversationTurn && runIssueId !== issueId) {
+            throw conflict("This conversation turn belongs to another conversation session; it cannot post here");
+          }
+          if (context.conversationSessionGeneration !== current.conversationSessionGeneration) {
+            throw conflict("Conversation session changed; this reply belongs to an earlier session");
+          }
         }
       }
       if (options?.completionReply && actor.agentId && actor.runId) {

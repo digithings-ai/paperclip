@@ -292,6 +292,18 @@ import { createNativeSessionHandoffLoader } from "./native-runtime/native-sessio
 import { normalizeResponsibleUserDenialCode } from "./responsible-user-denial-run-outcomes.js";
 import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
 import {
+  redactAdapterResultForPersistence,
+  redactContextSnapshotForPersistence,
+  redactPersistedRunOutput,
+  redactPersistedRunText,
+  redactPersistedRunTextOrNull,
+} from "./run-output-redaction.js";
+import {
+  resolveSeatSessionStorePath,
+  scrubSeatStoreInPlace,
+  type SeatStoreScrubOutcome,
+} from "./seat-store-redaction.js";
+import {
   providerTraceStore,
   PROVIDER_TRACE_MAX_BYTES,
 } from "./provider-trace-store.js";
@@ -519,17 +531,29 @@ import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   RUN_LIVENESS_CONTINUATION_REASON,
+  ORPHANED_RUN_CONTINUATION_ERROR_CODE,
+  ORPHANED_RUN_CONTINUATION_DECISION_CONTINUED,
+  ORPHANED_RUN_CONTINUATION_DECISION_DISPATCHED_AGAIN,
+  ORPHANED_RUN_CONTINUATION_DECISION_EXHAUSTED,
   buildRunLivenessContinuationIdempotencyKey,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
+  buildOrphanedRunContinuationIdempotencyKey,
   buildSuccessfulRunHandoffRequiredNotice,
   decideRunLivenessContinuation,
   decideSuccessfulRunHandoff,
+  evaluateOrphanedRunContinuationEligibility,
+  evaluateOrphanedRunContinuationPreflight,
   findExistingFinishSuccessfulRunHandoffWake,
   findExistingRunLivenessContinuationWake,
+  findLaterRunOnIssue,
+  findPendingOrphanedRunContinuationWake,
   isSuccessfulRunHandoffValidPathSkip,
   SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY,
   readContinuationAttempt,
+  readOrphanedRunContinuationGraceMs,
 } from "./recovery/index.js";
+import type { OrphanedRunContinuationDecision, RunContinuationSource } from "./recovery/index.js";
+import { readHostHealth, type HostHealth } from "./host-health.js";
 import {
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
@@ -3745,7 +3769,12 @@ export function compactRunLogChunk(
   chunk: string,
   maxChars = MAX_PERSISTED_LOG_CHUNK_CHARS,
 ) {
-  const normalized = redactSensitiveText(redactInlineBase64ImageData(chunk));
+  // The run log is stored. A seat that printed its environment wrote the raw
+  // token into the log. The chunk is redacted with the rule of the runner,
+  // which finds a credential in every shape that the output can take.
+  const normalized = redactPersistedRunText(
+    redactInlineBase64ImageData(chunk),
+  );
   if (normalized.length <= maxChars) return normalized;
 
   const headChars = Math.max(0, Math.floor(maxChars * 0.6));
@@ -3753,6 +3782,123 @@ export function compactRunLogChunk(
   const omittedChars = Math.max(0, normalized.length - headChars - tailChars);
   const marker = `\n[paperclip truncated run log chunk: omitted ${omittedChars} chars]\n`;
   return `${normalized.slice(0, headChars)}${marker}${normalized.slice(normalized.length - tailChars)}`;
+}
+
+/**
+ * Redact the context snapshot of a run patch before the board database stores
+ * it. The snapshot carries the issue, the wake comment and the task markdown
+ * of the run. A credential pasted into any of them reaches the column as it
+ * is, because the registered secret keys do not hold the board credential.
+ * The run keeps its own copy in memory, so the seat still reads the text that
+ * it was given.
+ */
+function redactHeartbeatRunPatch(
+  patch: Partial<typeof heartbeatRuns.$inferInsert> | undefined,
+): Partial<typeof heartbeatRuns.$inferInsert> | undefined {
+  if (!patch) return patch;
+  const contextSnapshot = patch.contextSnapshot;
+  if (!contextSnapshot) return patch;
+  return {
+    ...patch,
+    contextSnapshot: redactContextSnapshotForPersistence(contextSnapshot),
+  };
+}
+
+/**
+ * Redact the credential values in the session store of a seat, after a run.
+ * The store is the copy of the run that the seat keeps. A seat that printed
+ * its environment wrote the raw token into that store, so the store is
+ * scrubbed here, on the success path and on the failure path.
+ *
+ * The scrub never removes a row: the value is redacted in place. A seat that
+ * runs writes to that store while it runs, so the scrub waits until no run of
+ * the seat is writing. A seat whose store path is unknown is reported, so the
+ * reader of the log knows that the seat was not scrubbed.
+ */
+async function scrubSeatSessionStoreAfterRun(
+  db: Db,
+  run: { id: string },
+  agent: { id: string; adapterConfig: unknown },
+): Promise<SeatStoreScrubOutcome> {
+  const resolved = resolveSeatSessionStorePath(agent.adapterConfig);
+  if (!resolved.store) {
+    logger.warn(
+      { runId: run.id, agentId: agent.id, reason: resolved.reason },
+      "the session store of the seat is unknown, the seat was not scrubbed",
+    );
+    return {
+      store: null,
+      scrubbed: false,
+      notScrubbed: true,
+      reason: resolved.reason,
+      counts: null,
+    };
+  }
+  const seatStore = resolved.store;
+  try {
+    const busy = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.agentId, agent.id),
+          eq(heartbeatRuns.status, "running"),
+          ne(heartbeatRuns.id, run.id),
+        ),
+      );
+    if (busy.length > 0) {
+      logger.info(
+        { runId: run.id, agentId: agent.id, store: seatStore },
+        "the seat of the run is busy, the session store is left alone",
+      );
+      return {
+        store: seatStore,
+        scrubbed: false,
+        notScrubbed: true,
+        reason: "the seat of the run is busy",
+        counts: null,
+      };
+    }
+    // The automatic scrub never removes a row. The brief says that the value
+    // is redacted in place.
+    const seatCounts = scrubSeatStoreInPlace(seatStore, {
+      dropUnrepairable: false,
+      allowRowDeletion: false,
+    });
+    if (seatCounts.fieldsChanged > 0 || seatCounts.skipped) {
+      logger.info(
+        {
+          runId: run.id,
+          agentId: agent.id,
+          store: seatStore,
+          valuesScanned: seatCounts.valuesScanned,
+          fieldsChanged: seatCounts.fieldsChanged,
+          rowsChanged: seatCounts.rowsChanged,
+          skipped: seatCounts.skipped,
+        },
+        "redacted credential values from the session store of the seat",
+      );
+    }
+    return {
+      store: seatStore,
+      scrubbed: seatCounts.skipped === null,
+      notScrubbed: seatCounts.skipped !== null,
+      reason: seatCounts.skipped,
+      counts: seatCounts,
+    };
+  } catch (err) {
+    logger.warn(
+      { err, runId: run.id, agentId: agent.id },
+      "failed to redact the session store of the seat",
+    );
+    return {
+      store: seatStore,
+      scrubbed: false,
+      notScrubbed: true,
+      reason: err instanceof Error ? err.message : String(err),
+      counts: null,
+    };
+  }
 }
 
 function normalizeMaxConcurrentRuns(value: unknown) {
@@ -12950,6 +13096,10 @@ export function heartbeatService(
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
   ) {
+    // The context snapshot of a patch is stored. It is redacted before the
+    // write, so a credential that came with the issue, the wake comment or
+    // the task markdown never reaches the column.
+    patch = redactHeartbeatRunPatch(patch);
     const previousStatus = await db
       .select()
       .from(heartbeatRuns)
@@ -13036,6 +13186,10 @@ export function heartbeatService(
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
   ) {
+    // The context snapshot of a patch is stored. It is redacted before the
+    // write, so a credential that came with the issue, the wake comment or
+    // the task markdown never reaches the column.
+    patch = redactHeartbeatRunPatch(patch);
     // fromStatuses can name a terminal status as its own source (for example,
     // an idempotent "still failed" patch), so the write below is not always a
     // genuine transition. Read the pre-write status to tell the two apart.
@@ -13282,9 +13436,16 @@ export function heartbeatService(
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
   ) {
     if (!wakeupRequestId) return;
+    // The error column is text that the provider wrote. A call site passes the
+    // raw `error.message`, and that message can hold the value of a credential.
+    // The redaction is here, so every call site is covered.
+    const storedPatch =
+      patch && typeof patch.error === "string"
+        ? { ...patch, error: redactPersistedRunText(patch.error) }
+        : patch;
     await db
       .update(agentWakeupRequests)
-      .set({ status, ...patch, updatedAt: new Date() })
+      .set({ status, ...storedPatch, updatedAt: new Date() })
       // Reassignment revokes requests transactionally. Late execution settlement
       // must not turn a revoked request back into authority for a later retry.
       .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
@@ -13317,21 +13478,55 @@ export function heartbeatService(
 
   async function handleRunLivenessContinuation(
     run: typeof heartbeatRuns.$inferSelect,
-  ) {
+    source: RunContinuationSource = { kind: "liveness" },
+  ): Promise<{
+    enqueued: boolean;
+    reason: string;
+    // "exhausted" and "continued" are the two terminal outcomes: the attempt
+    // cap is reached, or a continuation was enqueued. The orphaned-run sweep
+    // marks the run with them so the run is never a candidate again.
+    decision?: "continued" | "exhausted";
+  }> {
     const context = parseObject(run.contextSnapshot);
     if (
       readNonEmptyString(context.goalControlRequestId) ||
       context.resumeSessionGoalHeartbeat === true
     )
-      return;
+      return {
+        enqueued: false,
+        reason: "run carries a goal control request",
+      };
     const livenessState = run.livenessState as RunLivenessState | null;
-    if (livenessState !== "plan_only" && livenessState !== "empty_response")
-      return;
+    // The liveness path only continues the two actionable liveness states.
+    // The orphaned-run path is gated on the error code the recovery backstop
+    // wrote, because the backstop never writes a liveness state and
+    // "needs_followup" is also produced by two cases that are not safe to
+    // auto-continue.
+    const actionableLivenessState =
+      livenessState === "plan_only" || livenessState === "empty_response"
+        ? livenessState
+        : null;
+    if (source.kind === "liveness" && !actionableLivenessState) {
+      return {
+        enqueued: false,
+        reason: "liveness state is not actionable for continuation",
+      };
+    }
+    if (
+      source.kind === "orphaned_run" &&
+      run.errorCode !== ORPHANED_RUN_CONTINUATION_ERROR_CODE
+    ) {
+      return {
+        enqueued: false,
+        reason: "run error code is not eligible for continuation",
+      };
+    }
 
     const issueId = readNonEmptyString(context.issueId);
-    if (!issueId) return;
+    if (!issueId) return { enqueued: false, reason: "run context has no issue id" };
     const waitingContext = await getIssueExecutionContext(run.companyId, issueId);
-    if (isWaitingConversation(waitingContext) || waitingContext?.externalConversationState === "waiting") return;
+    if (isWaitingConversation(waitingContext) || waitingContext?.externalConversationState === "waiting")
+      return { enqueued: false, reason: "issue is waiting on a conversation" };
 
     const [issue, agent] = await Promise.all([
       db
@@ -13369,12 +13564,20 @@ export function heartbeatService(
 
     const nextAttempt = readContinuationAttempt(run.continuationAttempt) + 1;
     const idempotencyKey = issue
-      ? buildRunLivenessContinuationIdempotencyKey({
-          issueId: issue.id,
-          sourceRunId: run.id,
-          livenessState,
-          nextAttempt,
-        })
+      ? source.kind === "orphaned_run"
+        ? buildOrphanedRunContinuationIdempotencyKey({
+            issueId: issue.id,
+            sourceRunId: run.id,
+            errorCode: source.errorCode,
+            nextAttempt,
+          })
+        : buildRunLivenessContinuationIdempotencyKey({
+            issueId: issue.id,
+            sourceRunId: run.id,
+            // The liveness path only reaches here with an actionable state.
+            livenessState: actionableLivenessState as RunLivenessState,
+            nextAttempt,
+          })
       : null;
     const existingWake = idempotencyKey
       ? await findExistingRunLivenessContinuationWake(db, {
@@ -13392,6 +13595,7 @@ export function heartbeatService(
       nextAction: run.nextAction,
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
+      source,
     });
 
     if (decision.kind === "exhausted") {
@@ -13403,10 +13607,12 @@ export function heartbeatService(
         issueId,
         comment: decision.comment,
       });
-      return;
+      return { enqueued: false, reason: "continuation attempts exhausted", decision: "exhausted" };
     }
 
-    if (decision.kind !== "enqueue") return;
+    if (decision.kind !== "enqueue") {
+      return { enqueued: false, reason: decision.reason };
+    }
 
     const continuationRun = await enqueueWakeup(run.agentId, {
       source: "automation",
@@ -13432,6 +13638,12 @@ export function heartbeatService(
         })
         .where(eq(heartbeatRuns.id, run.id));
     }
+
+    return {
+      enqueued: Boolean(continuationRun),
+      reason: continuationRun ? "continuation enqueued" : "continuation wake was not created",
+      ...(continuationRun ? { decision: "continued" as const } : {}),
+    };
   }
 
   function issueUiLink(
@@ -13960,8 +14172,11 @@ export function heartbeatService(
   ) {
     const eventAt = new Date();
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    // The run event is stored. A seat that printed its environment wrote the
+    // raw token into the event. The message and the payload are redacted with
+    // the rule of the runner, which finds a credential in every shape.
     const sanitizedMessage = event.message
-      ? redactSensitiveText(
+      ? redactPersistedRunText(
           redactCurrentUserText(event.message, currentUserRedactionOptions),
         )
       : event.message;
@@ -13971,12 +14186,17 @@ export function heartbeatService(
     const secretSanitizedPayload = boundedPayload
       ? redactEventPayload(boundedPayload)
       : boundedPayload;
-    const sanitizedPayload = secretSanitizedPayload
+    const currentUserSanitizedPayload = secretSanitizedPayload
       ? redactCurrentUserValue(
           secretSanitizedPayload,
           currentUserRedactionOptions,
         )
       : secretSanitizedPayload;
+    const sanitizedPayload = currentUserSanitizedPayload
+      ? (redactPersistedRunOutput(currentUserSanitizedPayload) as
+          | Record<string, unknown>
+          | undefined)
+      : currentUserSanitizedPayload;
     const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
@@ -14307,7 +14527,7 @@ export function heartbeatService(
           triggerDetail: "system",
           status: "queued",
           wakeupRequestId: wakeupRequest.id,
-          contextSnapshot: retryContextSnapshot,
+          contextSnapshot: redactContextSnapshotForPersistence(retryContextSnapshot),
           responsibleUserId,
           sessionIdBefore: sessionBefore,
           retryOfRunId: run.id,
@@ -16104,7 +16324,7 @@ export function heartbeatService(
             triggerDetail: "system",
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
-            contextSnapshot: retryContextSnapshot,
+            contextSnapshot: redactContextSnapshotForPersistence(retryContextSnapshot),
             ...(hasConversationContinuationPolicy(run.resultJson)
               ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,
@@ -16734,7 +16954,7 @@ export function heartbeatService(
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot,
+          contextSnapshot: redactContextSnapshotForPersistence(contextSnapshot),
           updatedAt: now,
         })
         .where(
@@ -17928,9 +18148,11 @@ export function heartbeatService(
                     ...legacyControllerClaim(run.runtimeMode),
                   responsibleUserId,
                   startedAt: lockedRun.startedAt ?? claimedAt,
-                  contextSnapshot: withQueuedCommentIdsInRunContext(
-                    lockedRun.contextSnapshot,
-                    liveIds,
+                  contextSnapshot: redactContextSnapshotForPersistence(
+                    withQueuedCommentIdsInRunContext(
+                      lockedRun.contextSnapshot,
+                      liveIds,
+                    ),
                   ),
                   updatedAt: claimedAt,
                 })
@@ -19962,6 +20184,237 @@ export function heartbeatService(
     return recovery.sweepStaleIssueLocks();
   }
 
+  // The candidate window is a bounded scan over an unbounded set. A run the
+  // sweep cannot act on (no issue id in its context, a continuation refused
+  // for a permanent reason) is skipped without a decision, so it keeps its
+  // old timestamp and stays at the front of the window on every tick. Once
+  // more such rows exist than the window holds, a fresh orphan is never
+  // inside the window again and the feature stops working, silently and
+  // permanently. The watermark moves the window forward one scan at a time
+  // and wraps around at the end of the set, so every undecided candidate is
+  // reached within a bounded number of ticks however many rows the sweep
+  // skips.
+  const orphanedRunContinuationWatermarks = new Map<
+    string,
+    { updatedAt: Date; id: string }
+  >();
+
+  // Bounded continuation for the runs the recovery backstop terminalized.
+  //
+  // The backstop terminalizes a run whose process and sandbox are gone and
+  // never re-dispatches it, so the work of that run is lost unless the seat
+  // is dispatched again. The backstop keeps terminalizing; this sweep is the
+  // separate, bounded path that continues such a run, and only when every
+  // gate is open:
+  //
+  //  - the run carries the process-death error code (never the issue-terminal
+  //    one, which means the issue already finished),
+  //  - the grace period after the work stopped has passed, so a seat that
+  //    was picked up again by hand or by the wake queue is left alone,
+  //  - the host is not saturated, so the continuation does not land on the
+  //    same saturated host that killed the run,
+  //  - the issue has no later run on it, and no continuation of this run is
+  //    still in flight.
+  async function sweepOrphanedRunContinuations(opts?: {
+    now?: Date;
+    companyId?: string;
+    graceMs?: number;
+    hostHealth?: HostHealth;
+    limit?: number;
+  }) {
+    const now = opts?.now ?? new Date();
+    const graceMs = opts?.graceMs ?? readOrphanedRunContinuationGraceMs();
+    const hostHealth = opts?.hostHealth ?? readHostHealth();
+    const limit = opts?.limit ?? 200;
+    // One watermark per scope: the sweep runs once per tick for the whole
+    // instance, and a company-scoped sweep keeps its own position.
+    const watermarkKey = opts?.companyId ?? "*";
+    const watermark = orphanedRunContinuationWatermarks.get(watermarkKey);
+
+    const candidates = await db
+      .select({
+        id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        status: heartbeatRuns.status,
+        errorCode: heartbeatRuns.errorCode,
+        lastOutputAt: heartbeatRuns.lastOutputAt,
+        finishedAt: heartbeatRuns.finishedAt,
+        startedAt: heartbeatRuns.startedAt,
+        createdAt: heartbeatRuns.createdAt,
+        updatedAt: heartbeatRuns.updatedAt,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+      })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.status, "interrupted"),
+          eq(heartbeatRuns.errorCode, ORPHANED_RUN_CONTINUATION_ERROR_CODE),
+          // A run the sweep already decided about is never a candidate again.
+          // Without this filter a decided row keeps its old timestamp forever,
+          // the candidate window fills with decided rows, and a fresh orphan is
+          // never reached: the feature stops working silently and permanently.
+          isNull(heartbeatRuns.orphanedContinuationDecision),
+          opts?.companyId
+            ? eq(heartbeatRuns.companyId, opts.companyId)
+            : undefined,
+          // The window continues where the last scan stopped, so a candidate
+          // the sweep cannot act on never hides the ones behind it.
+          watermark
+            ? or(
+                gt(heartbeatRuns.updatedAt, watermark.updatedAt),
+                and(
+                  eq(heartbeatRuns.updatedAt, watermark.updatedAt),
+                  gt(heartbeatRuns.id, watermark.id),
+                ),
+              )
+            : undefined,
+        ),
+      )
+      .orderBy(asc(heartbeatRuns.updatedAt), asc(heartbeatRuns.id))
+      .limit(limit);
+
+    const skipped: string[] = [];
+    let continued = 0;
+    let eligible = 0;
+
+    for (const candidate of candidates) {
+      const preflight = evaluateOrphanedRunContinuationPreflight({
+        run: candidate,
+        now,
+        graceMs,
+        hostSaturated: hostHealth.saturated,
+      });
+      if (!preflight.eligible) {
+        skipped.push(`${candidate.id}: ${preflight.reason}`);
+        continue;
+      }
+
+      const issueId = issueIdFromRunContext(candidate.contextSnapshot);
+      if (!issueId) {
+        skipped.push(`${candidate.id}: run context has no issue id`);
+        continue;
+      }
+
+      const pendingWake = await findPendingOrphanedRunContinuationWake(db, {
+        companyId: candidate.companyId,
+        issueId,
+        sourceRunId: candidate.id,
+      });
+      const laterRun = await findLaterRunOnIssue(db, {
+        companyId: candidate.companyId,
+        issueId,
+        sourceRunId: candidate.id,
+        after: preflight.workStoppedAt,
+      });
+
+      // The shared helper is the gate production acts on: both "at most one"
+      // gates live in it, so the helper and the sweep cannot drift apart.
+      const eligibility = evaluateOrphanedRunContinuationEligibility({
+        run: candidate,
+        now,
+        graceMs,
+        hostSaturated: hostHealth.saturated,
+        laterRunOnIssue: Boolean(laterRun),
+        continuationInFlight: Boolean(pendingWake),
+      });
+      if (!eligibility.eligible) {
+        skipped.push(`${candidate.id}: ${eligibility.reason}`);
+        if (laterRun) {
+          // The issue was dispatched again, so this orphan is never continued.
+          // Mark it: an unmarked row keeps its old timestamp and fills the
+          // candidate window until a fresh orphan is unreachable.
+          await markOrphanedRunContinuationDecision(
+            candidate.id,
+            ORPHANED_RUN_CONTINUATION_DECISION_DISPATCHED_AGAIN,
+          );
+        }
+        continue;
+      }
+
+      eligible += 1;
+      const run = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, candidate.id))
+        .then((rows) => rows[0] ?? null);
+      if (!run) {
+        skipped.push(`${candidate.id}: run row disappeared during the sweep`);
+        continue;
+      }
+      const outcome = await handleRunLivenessContinuation(run, {
+        kind: "orphaned_run",
+        errorCode: ORPHANED_RUN_CONTINUATION_ERROR_CODE,
+      });
+      if (outcome.enqueued) {
+        continued += 1;
+        await markOrphanedRunContinuationDecision(
+          candidate.id,
+          ORPHANED_RUN_CONTINUATION_DECISION_CONTINUED,
+        );
+      } else {
+        skipped.push(`${candidate.id}: ${outcome.reason}`);
+        if (outcome.decision === "exhausted") {
+          await markOrphanedRunContinuationDecision(
+            candidate.id,
+            ORPHANED_RUN_CONTINUATION_DECISION_EXHAUSTED,
+          );
+        }
+      }
+    }
+
+    // The window continues where this scan stopped. A scan that reached the
+    // end of the candidate set starts the rotation again from the oldest row
+    // on the next tick.
+    const lastCandidate = candidates[candidates.length - 1];
+    if (!lastCandidate || candidates.length < limit) {
+      orphanedRunContinuationWatermarks.delete(watermarkKey);
+    } else {
+      orphanedRunContinuationWatermarks.set(watermarkKey, {
+        updatedAt: lastCandidate.updatedAt,
+        id: lastCandidate.id,
+      });
+    }
+
+    if (candidates.length >= limit) {
+      // The candidate window is full, so the next candidate sits behind the
+      // limit. Say so: a sweep that can no longer see fresh orphans must not
+      // look like a sweep that found nothing to do.
+      logger.warn(
+        {
+          limit,
+          scanned: candidates.length,
+          eligible,
+          continued,
+          skipped: skipped.length,
+        },
+        "orphaned run continuation sweep filled its candidate window",
+      );
+    }
+
+    return {
+      scanned: candidates.length,
+      eligible,
+      continued,
+      skipped: skipped.length,
+      skippedReasons: skipped,
+      hostSaturated: hostHealth.saturated,
+      graceMs,
+    };
+  }
+
+  // The sweep's decision about one orphan run. A decided run is never a
+  // candidate again, so the candidate window stays bounded however many
+  // decided rows the table holds.
+  async function markOrphanedRunContinuationDecision(
+    runId: string,
+    decision: OrphanedRunContinuationDecision,
+  ) {
+    await db
+      .update(heartbeatRuns)
+      .set({ orphanedContinuationDecision: decision })
+      .where(eq(heartbeatRuns.id, runId));
+  }
+
   function issueIdFromRunContext(contextSnapshot: unknown) {
     const context = parseObject(contextSnapshot);
     return (
@@ -21042,7 +21495,7 @@ export function heartbeatService(
           // A retry must retain the original run-key affinity even if the host
           // crashes after committing a pin but before recording its selection.
           if (routerTaskKey !== run.contextSnapshot?.aiRouterTaskKey) {
-            await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: routerTaskKey })}::jsonb` }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
+            await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${redactPersistedRunText(JSON.stringify({ aiRouterTaskKey: routerTaskKey }))}::jsonb` }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
           }
           context.aiRouterTaskKey = routerTaskKey;
           const savedIdentity = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity;
@@ -21060,7 +21513,7 @@ export function heartbeatService(
           if (issueAssigneeOverrides) issueAssigneeOverrides = { ...issueAssigneeOverrides, adapterConfig: applyAiConnectionRouterTaskSettings(issueAssigneeOverrides.adapterConfig ?? {}, selection) };
           agent = { ...agent, adapterConfig: config };
           context.aiRouterSelection = selection;
-          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: context.aiRouterTaskKey, aiRouterSelection: selection })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${redactPersistedRunText(JSON.stringify({ aiRouterTaskKey: context.aiRouterTaskKey, aiRouterSelection: selection }))}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "Using task-pinned pool account", payload: { poolId: selection.poolId, memberId: selection.memberId, provider: aiBinding.provider, model: config.model, notes: selection.notes } });
         } catch (error) {
           if (error instanceof AiConnectionPoolExhausted && !routerHasPersistedInput) {
@@ -21841,7 +22294,7 @@ export function heartbeatService(
         Object.assign(resolvedConfig, managedAiRuntime.config);
         for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
         context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
-        await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+        await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${redactPersistedRunText(JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) }))}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
       }
       if (secretManifest.length > 0) {
         context.paperclipSecrets = {
@@ -22711,7 +23164,7 @@ export function heartbeatService(
         await db
           .update(heartbeatRuns)
           .set({
-            contextSnapshot: context,
+            contextSnapshot: redactContextSnapshotForPersistence(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id));
@@ -23082,7 +23535,7 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: context,
+          contextSnapshot: redactContextSnapshotForPersistence(context),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -23375,7 +23828,7 @@ export function heartbeatService(
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: context,
+            contextSnapshot: redactContextSnapshotForPersistence(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))
@@ -23597,7 +24050,7 @@ export function heartbeatService(
           await db
             .update(heartbeatRuns)
             .set({
-              contextSnapshot: context,
+              contextSnapshot: redactContextSnapshotForPersistence(context),
               updatedAt: new Date(),
             })
             .where(eq(heartbeatRuns.id, run.id));
@@ -25178,6 +25631,11 @@ export function heartbeatService(
           }
           if (instructionSave) adapterResult.resultJson = { ...adapterResult.resultJson, instructionSave };
           adapterResult = applyWorkspaceRestoreFailure(adapterResult);
+          // The adapter returns the raw output of the provider process. A seat
+          // that prints its own environment puts raw credentials in that
+          // output. Redact the secret-shaped values before the result reaches
+          // the board database and every backup of it.
+          adapterResult = redactAdapterResultForPersistence(adapterResult);
           // A returned result can include a failed restore. Keep the workspace
           // barrier closed until required files have been restored.
           // If recording the barrier itself fails, propagate as a run failure
@@ -25479,7 +25937,7 @@ export function heartbeatService(
           await db
             .update(heartbeatRuns)
             .set({
-              contextSnapshot: context,
+              contextSnapshot: redactContextSnapshotForPersistence(context),
               updatedAt: new Date(),
             })
             .where(eq(heartbeatRuns.id, run.id));
@@ -25554,7 +26012,7 @@ export function heartbeatService(
           usageBasis: adapterResult.usageBasis ?? null,
         });
         const normalizedUsage = sessionUsageResolution.normalizedUsage;
-        const runErrorMessage =
+        const runErrorMessage = redactPersistedRunTextOrNull(
           outcome === "cancelled"
             ? redactCurrentUserText(latestRun?.error ?? adapterResult.errorMessage ?? "Cancelled", currentUserRedactionOptions)
             : outcome === "succeeded"
@@ -25563,7 +26021,8 @@ export function heartbeatService(
                   adapterResult.errorMessage ??
                     (outcome === "timed_out" ? "Timed out" : "Adapter failed"),
                   currentUserRedactionOptions,
-                );
+                ),
+        );
         const recordedResponsibleUserDenialCode =
           normalizeResponsibleUserDenialCode(latestRun?.errorCode);
         const runErrorCode =
@@ -25671,7 +26130,7 @@ export function heartbeatService(
               } as Record<string, unknown>)
             : null;
 
-        const persistedResultJson = cancellationResultJson(latestRun ?? run, outcome, mergeHeartbeatRunResultJson(
+        const mergedResultJson = cancellationResultJson(latestRun ?? run, outcome, mergeHeartbeatRunResultJson(
           mergeRunStopMetadataForAgent(agent, outcome, {
             resultJson: mergeAdapterRecoveryMetadata({
               resultJson: {
@@ -25692,6 +26151,12 @@ export function heartbeatService(
           }),
           adapterResult.summary ?? null,
         ), runErrorCode, runErrorMessage);
+        // Redact at the persistence boundary. The merged result can still hold
+        // output that was stored before this run started, and the run row is
+        // what the database backups copy.
+        const persistedResultJson = redactPersistedRunOutput(
+          mergedResultJson,
+        ) as Record<string, unknown> | null;
 
         const finalRunPatch: Partial<typeof heartbeatRuns.$inferInsert> = {
           finishedAt: new Date(),
@@ -25769,6 +26234,13 @@ export function heartbeatService(
               persistedResultJson,
             )) ?? persistedRun;
         }
+
+        // The seat keeps its own copy of the run in the session store of the
+        // seat. A seat that printed its environment wrote the raw token into
+        // that store. The copy of the board is redacted above. This removes
+        // the copy that the seat keeps, so a backup of the seat home holds no
+        // raw value either.
+        await scrubSeatSessionStoreAfterRun(db, run, agent);
 
         await setWakeupStatus(
           run.wakeupRequestId,
@@ -26272,9 +26744,16 @@ export function heartbeatService(
         // A process adapter may throw while its owned Stop is joining the
         // child. Let the cancellation write settle before attempting failure.
         await processRunCancellationSettlements.get(run.id)?.settled;
-        const message = redactCurrentUserText(
-          err instanceof Error ? err.message : "Unknown adapter failure",
-          await getCurrentUserRedactionOptions(),
+        // The failure text reaches the run row, the result of the run, the
+        // wakeup request, the run event, the session and the agent status. A
+        // seat that printed its environment wrote the raw token into the
+        // error, so the failure text is redacted with the rule of the runner
+        // before it is stored.
+        const message = redactPersistedRunText(
+          redactCurrentUserText(
+            err instanceof Error ? err.message : "Unknown adapter failure",
+            await getCurrentUserRedactionOptions(),
+          ),
         );
         const workspaceValidationFailure = isWorkspaceValidationFailure(err)
           ? err
@@ -26489,6 +26968,11 @@ export function heartbeatService(
             Boolean(nonRetryablePreflightFailureCode(err)) ||
             isWorkspaceSyncConflictFailure(message),
         });
+
+        // The run failed, so the seat may hold a raw credential in its own
+        // session store. The store is scrubbed here as well, so a failed run
+        // leaves no raw value behind.
+        await scrubSeatSessionStoreAfterRun(db, run, agent);
       }
     } catch (outerErr) {
       if (
@@ -26529,11 +27013,18 @@ export function heartbeatService(
       } else {
         // Setup code before adapter.execute threw (e.g. ensureRuntimeState, resolveWorkspaceForRun).
         // The inner catch did not fire, so we must record the failure here.
-        const message = redactCurrentUserText(
-          outerErr instanceof Error
-            ? outerErr.message
-            : "Unknown setup failure",
-          await getCurrentUserRedactionOptions(),
+        // The failure text reaches the run row, the result of the run, the
+        // wakeup request, the run event and the agent status. A seat that
+        // printed its environment wrote the raw token into the error, so the
+        // failure text is redacted with the rule of the runner before it is
+        // stored.
+        const message = redactPersistedRunText(
+          redactCurrentUserText(
+            outerErr instanceof Error
+              ? outerErr.message
+              : "Unknown setup failure",
+            await getCurrentUserRedactionOptions(),
+          ),
         );
         // A missing secret/env binding is a known pre-dispatch configuration gap,
         // not an opaque setup crash. Surface it with its own errorCode so the
@@ -26742,6 +27233,14 @@ export function heartbeatService(
             keepIdleOnFailure: Boolean(nonRetryablePreflightCode),
           }).catch(() => undefined);
         }
+
+        // The run failed before the provider ran, so the seat may still hold
+        // a raw credential in its own session store. The store is scrubbed
+        // here as well, so a failed run leaves no raw value behind.
+        await scrubSeatSessionStoreAfterRun(db, run, {
+          id: run.agentId,
+          adapterConfig: setupFailureAgent?.adapterConfig ?? null,
+        });
       }
     } finally {
       await nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
@@ -28974,12 +29473,14 @@ export function heartbeatService(
               retryOfRunId: failedChatRetry
                 ? durableRequest!.failedRunRetry!.failedRunId
                 : opts.failedRunId ?? automaticParentRunId,
-              contextSnapshot: adoptedComments.length
-                ? withQueuedCommentIdsInRunContext(
-                    enrichedContextSnapshot,
-                    adoptedCommentIds,
-                  )
-                : enrichedContextSnapshot,
+              contextSnapshot: redactContextSnapshotForPersistence(
+                adoptedComments.length
+                  ? withQueuedCommentIdsInRunContext(
+                      enrichedContextSnapshot,
+                      adoptedCommentIds,
+                    )
+                  : enrichedContextSnapshot,
+              ),
               sessionIdBefore: explicitContinuation ? null : sessionBefore,
               continuationAttempt,
               ...(reconciledSourceRunId
@@ -29111,7 +29612,7 @@ export function heartbeatService(
       Boolean(sameScopeRunningRun) &&
       !sameScopeQueuedRun &&
       shouldQueueFollowupForRunningIssueWake({
-        contextSnapshot: enrichedContextSnapshot,
+        contextSnapshot: redactContextSnapshotForPersistence(enrichedContextSnapshot),
         wakeCommentId,
       });
     // Unscoped manual wakes need their own receipt and execution identity too.
@@ -29142,7 +29643,7 @@ export function heartbeatService(
       const mergedRun = await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: mergedContextSnapshot,
+          contextSnapshot: redactContextSnapshotForPersistence(mergedContextSnapshot),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
@@ -29243,7 +29744,7 @@ export function heartbeatService(
           status: "queued",
           responsibleUserId: await resolveQueuedResponsibleUserId(),
           wakeupRequestId: wakeupRequest.id,
-          contextSnapshot: enrichedContextSnapshot,
+          contextSnapshot: redactContextSnapshotForPersistence(enrichedContextSnapshot),
           sessionIdBefore: sessionBefore,
           continuationAttempt,
         })
@@ -30565,6 +31066,8 @@ export function heartbeatService(
     resumeExecutionWaitComments,
 
     sweepStaleIssueLocks,
+
+    sweepOrphanedRunContinuations,
 
     reconcileResolvedDependencyWakes,
 
