@@ -1680,14 +1680,19 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           // a successful enqueue. The review issue ensured above carries this
           // fingerprint and would short-circuit the next reconcile as
           // "review open", so retire it with the failed trigger.
+          let retired = true;
           try {
             await issuesSvc.update(watchdogIssue.id, { status: "cancelled" });
-          } catch {
-            // The skip stands even if the issue could not be retired.
+          } catch (retireErr) {
+            retired = false;
+            logger.warn(
+              { watchdogId: watchdog.id, watchdogIssueId: watchdogIssue.id, err: retireErr },
+              "task watchdog could not retire the review issue after a 409",
+            );
           }
           logger.warn(
-            { watchdogId: watchdog.id, agentId: watchdog.watchdogAgentId },
-            "task watchdog skipped: agent not invokable, review issue retired",
+            { watchdogId: watchdog.id, agentId: watchdog.watchdogAgentId, retired },
+            "task watchdog skipped: agent not invokable",
           );
           return { state: "skipped" as const, reason: "watchdog_agent_not_invokable" };
         }
