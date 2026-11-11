@@ -988,4 +988,36 @@ describeEmbeddedPostgres("task watchdog scheduler", () => {
     expect(row?.lastObservedFingerprint).toBeNull();
     expect(row?.triggerCount).toBe(0);
   });
+
+  it("wakes the agent on a later reconcile after a 409 skip", async () => {
+    const companyId = await seedCompany();
+    const sourceId = await seedIssue(companyId, { identifier: "WDOG-409-RETRY", status: "done" });
+    const agentId = await seedAgent(companyId);
+    await seedWatchdog(companyId, sourceId, agentId);
+
+    const paused = taskWatchdogService(db, {
+      enqueueWakeup: async () => {
+        throw conflict("Agent is not invokable in its current state", {
+          status: "paused",
+          reason: "paused",
+          agentId,
+          agentStatus: "paused",
+        });
+      },
+    });
+    expect(await paused.reconcileTaskWatchdogs({ companyId })).toMatchObject({
+      checked: 1,
+      triggered: 0,
+      skipped: 1,
+    });
+
+    // The review issue the failed trigger ensured must not suppress the retry as
+    // "review open" once the seat is invokable again.
+    const { service, wakes } = createService();
+    const retried = await service.reconcileTaskWatchdogs({ companyId });
+
+    expect(retried).toMatchObject({ checked: 1, triggered: 1 });
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.agentId).toBe(agentId);
+  });
 });

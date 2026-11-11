@@ -6,6 +6,7 @@ import {
   afterAll,
   afterEach,
   beforeAll,
+  beforeEach,
   describe,
   expect,
   it,
@@ -161,6 +162,11 @@ describeEmbeddedPostgres("issue comment secret detection", () => {
       .where(eq(issueComments.issueId, issueId));
     return rows.length;
   }
+
+  // The guard is opt-in; these tests exercise it enabled.
+  beforeEach(async () => {
+    await instanceSettingsService(db).updateExperimental({ enableSecretWriteDetection: true });
+  });
 
   it("persists a clean comment (201)", async () => {
     const { companyId, issueId } = await seedIssue();

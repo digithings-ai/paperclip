@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import { documentService } from "../services/documents.js";
 import { fingerprintSecret } from "../services/secret-detection.js";
@@ -36,6 +36,12 @@ describeEmbeddedPostgres("issue document secret detection", () => {
 
   afterAll(async () => {
     await fixture.stop(db);
+  });
+
+  // The guard is opt-in; these tests exercise it enabled.
+  beforeEach(async () => {
+    const { instanceSettingsService } = await import("../services/instance-settings.js");
+    await instanceSettingsService(db).updateExperimental({ enableSecretWriteDetection: true });
   });
 
   it("persists a clean document (201)", async () => {

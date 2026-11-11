@@ -388,10 +388,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableSecretWriteDetection: {
     title: "Secret Write Detection",
     description:
-      "Refuse a write that carries a secret value before it is persisted. Issue comments are checked now; interactions, documents and work products follow through the same guard. The refusal names the matching rule and returns only a salted fingerprint of the value.",
+      "Refuse a write that carries a secret value before it is persisted. Issue comments are checked now; interactions, documents and work products follow through the same guard. The refusal names the matching rule and returns only a salted fingerprint of the value. Off by default: the guard also refuses system-authored writers (recovery, watchdog, email and chat channels), so enable it only once those callers handle a refusal.",
     tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
+    cloudDefault: false,
+    selfHostedDefault: false,
   },
   enableSandboxDuplexBridge: {
     title: "Sandbox Duplex Bridge",

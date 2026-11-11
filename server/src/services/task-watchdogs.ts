@@ -1610,37 +1610,39 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       classification,
       runId: opts.runId ?? null,
     });
-    const now = new Date();
-    await db
-      .update(issueWatchdogs)
-      .set({
-        watchdogIssueId: watchdogIssue.id,
-        lastObservedFingerprint: classification.stopFingerprint,
-        lastObservedStopSnapshot: classification.stopSnapshot,
-        lastTriggeredAt: now,
-        triggerCount: sql`${issueWatchdogs.triggerCount} + 1`,
-        updatedAt: now,
-      })
-      .where(eq(issueWatchdogs.id, watchdog.id));
+    const recordTrigger = async () => {
+      const now = new Date();
+      await db
+        .update(issueWatchdogs)
+        .set({
+          watchdogIssueId: watchdogIssue.id,
+          lastObservedFingerprint: classification.stopFingerprint,
+          lastObservedStopSnapshot: classification.stopSnapshot,
+          lastTriggeredAt: now,
+          triggerCount: sql`${issueWatchdogs.triggerCount} + 1`,
+          updatedAt: now,
+        })
+        .where(eq(issueWatchdogs.id, watchdog.id));
 
-    await logActivity(db, {
-      companyId: sourceIssue.companyId,
-      actorType: "system",
-      actorId: "system",
-      agentId: watchdog.watchdogAgentId,
-      runId: opts.runId ?? null,
-      action: "issue.task_watchdog_triggered",
-      entityType: "issue",
-      entityId: sourceIssue.id,
-      details: {
-        source: "task_watchdogs.evaluate",
-        watchdogId: watchdog.id,
-        watchdogIssueId: watchdogIssue.id,
-        stopFingerprint: classification.stopFingerprint,
-        stopSnapshot: classification.stopSnapshot,
-        stoppedLeaves: classification.stoppedLeaves,
-      },
-    });
+      await logActivity(db, {
+        companyId: sourceIssue.companyId,
+        actorType: "system",
+        actorId: "system",
+        agentId: watchdog.watchdogAgentId,
+        runId: opts.runId ?? null,
+        action: "issue.task_watchdog_triggered",
+        entityType: "issue",
+        entityId: sourceIssue.id,
+        details: {
+          source: "task_watchdogs.evaluate",
+          watchdogId: watchdog.id,
+          watchdogIssueId: watchdogIssue.id,
+          stopFingerprint: classification.stopFingerprint,
+          stopSnapshot: classification.stopSnapshot,
+          stoppedLeaves: classification.stoppedLeaves,
+        },
+      });
+    };
 
     const context = watchdogWakeContext({
       watchdog,
@@ -1660,6 +1662,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           requestedByActorType: "system",
           requestedByActorId: null,
         });
+        await recordTrigger();
         return {
           state: "triggered" as const,
           classification,
@@ -1673,22 +1676,18 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         const status = (err as { status?: number } | null)?.status;
         const message = String((err as { message?: unknown } | null)?.message ?? "");
         if (status === 409 && /not invokable/i.test(message)) {
-          // The trigger state above is written before the enqueue. Leaving it in
-          // place would make the next reconcile treat this fingerprint as already
-          // handled, so the agent would never be woken once it becomes invokable.
-          await db
-            .update(issueWatchdogs)
-            .set({
-              lastObservedFingerprint: null,
-              lastObservedStopSnapshot: null,
-              lastTriggeredAt: null,
-              triggerCount: sql`GREATEST(${issueWatchdogs.triggerCount} - 1, 0)`,
-              updatedAt: new Date(),
-            })
-            .where(eq(issueWatchdogs.id, watchdog.id));
+          // Nothing has been recorded yet: the trigger state is written only after
+          // a successful enqueue. The review issue ensured above carries this
+          // fingerprint and would short-circuit the next reconcile as
+          // "review open", so retire it with the failed trigger.
+          try {
+            await issuesSvc.update(watchdogIssue.id, { status: "cancelled" });
+          } catch {
+            // The skip stands even if the issue could not be retired.
+          }
           logger.warn(
             { watchdogId: watchdog.id, agentId: watchdog.watchdogAgentId },
-            "task watchdog skipped: agent not invokable, trigger state rolled back",
+            "task watchdog skipped: agent not invokable, review issue retired",
           );
           return { state: "skipped" as const, reason: "watchdog_agent_not_invokable" };
         }
@@ -1696,6 +1695,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       }
     }
 
+    await recordTrigger();
     return {
       state: "triggered" as const,
       classification,
