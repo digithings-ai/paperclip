@@ -91,8 +91,11 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableOwnerInstanceAdmin: z.boolean().default(false),
   // Refuse a write that carries a secret value before it is persisted (issue
   // comments first; interactions, documents and work products later). Default
-  // on. The response names the rule and carries only a salted fingerprint.
-  enableSecretWriteDetection: z.boolean().default(true),
+  // off: the guard refuses system-authored writers too (recovery, watchdog,
+  // email and chat channels), so it is turned on deliberately once those
+  // callers handle a refusal instead of failing the pass. The response names
+  // the rule and carries only a salted fingerprint.
+  enableSecretWriteDetection: z.boolean().default(false),
   // Kill switch for the sandbox duplex command-stream bridge. Default off. When
   // off the host keeps the file bridge for every run with no manifest change and
   // no redeploy. The host reads this per run before it selects the transport.

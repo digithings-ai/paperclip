@@ -961,7 +961,7 @@ describeEmbeddedPostgres("task watchdog scheduler", () => {
     const companyId = await seedCompany();
     const sourceId = await seedIssue(companyId, { identifier: "WDOG-409", status: "done" });
     const agentId = await seedAgent(companyId);
-    await seedWatchdog(companyId, sourceId, agentId);
+    const watchdog = await seedWatchdog(companyId, sourceId, agentId);
 
     const service = taskWatchdogService(db, {
       enqueueWakeup: async () => {
@@ -977,5 +977,15 @@ describeEmbeddedPostgres("task watchdog scheduler", () => {
     const result = await service.reconcileTaskWatchdogs({ companyId });
 
     expect(result).toMatchObject({ checked: 1, triggered: 0, skipped: 1 });
+
+    // The trigger state is written before the enqueue. If the 409 leaves it in
+    // place, the next reconcile treats the fingerprint as handled and the agent
+    // is never woken once it is unpaused.
+    const [row] = await db
+      .select()
+      .from(issueWatchdogs)
+      .where(eq(issueWatchdogs.id, watchdog.id));
+    expect(row?.lastObservedFingerprint).toBeNull();
+    expect(row?.triggerCount).toBe(0);
   });
 });

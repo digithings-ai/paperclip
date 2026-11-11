@@ -2,6 +2,7 @@ import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.j
 import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline-types.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { logger } from "../middleware/logger.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -1672,6 +1673,23 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         const status = (err as { status?: number } | null)?.status;
         const message = String((err as { message?: unknown } | null)?.message ?? "");
         if (status === 409 && /not invokable/i.test(message)) {
+          // The trigger state above is written before the enqueue. Leaving it in
+          // place would make the next reconcile treat this fingerprint as already
+          // handled, so the agent would never be woken once it becomes invokable.
+          await db
+            .update(issueWatchdogs)
+            .set({
+              lastObservedFingerprint: null,
+              lastObservedStopSnapshot: null,
+              lastTriggeredAt: null,
+              triggerCount: sql`GREATEST(${issueWatchdogs.triggerCount} - 1, 0)`,
+              updatedAt: new Date(),
+            })
+            .where(eq(issueWatchdogs.id, watchdog.id));
+          logger.warn(
+            { watchdogId: watchdog.id, agentId: watchdog.watchdogAgentId },
+            "task watchdog skipped: agent not invokable, trigger state rolled back",
+          );
           return { state: "skipped" as const, reason: "watchdog_agent_not_invokable" };
         }
         throw err;
