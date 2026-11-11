@@ -27,6 +27,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { taskWatchdogService } from "../services/task-watchdogs.ts";
+import { conflict } from "../errors.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 
@@ -929,5 +930,32 @@ describeEmbeddedPostgres("task watchdog scheduler", () => {
     });
 
     expect(result).toMatchObject({ checked: 0, triggered: 0 });
+  });
+
+  // 2026-11-11: stock 2026.1106.0 aborted startup here. reconcileTaskWatchdogs ran during
+  // boot with paused seats present, evaluateWatchdog called enqueueWakeup for a paused
+  // watchdog agent, the queue threw 409 "Agent is not invokable in its current state" and
+  // the error escaped all the way to "Paperclip server failed to start" — the same crash
+  // loop that began 2026-11-03. A paused watchdog agent must skip the wake, not kill boot.
+  it("skips the wake instead of throwing when the watchdog agent is not invokable", async () => {
+    const companyId = await seedCompany();
+    const sourceId = await seedIssue(companyId, { identifier: "WDOG-409", status: "done" });
+    const agentId = await seedAgent(companyId);
+    await seedWatchdog(companyId, sourceId, agentId);
+
+    const service = taskWatchdogService(db, {
+      enqueueWakeup: async () => {
+        throw conflict("Agent is not invokable in its current state", {
+          status: "paused",
+          reason: "paused",
+          agentId,
+          agentStatus: "paused",
+        });
+      },
+    });
+
+    const result = await service.reconcileTaskWatchdogs({ companyId });
+
+    expect(result).toMatchObject({ checked: 1, triggered: 0, skipped: 1 });
   });
 });

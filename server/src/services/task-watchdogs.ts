@@ -20,7 +20,7 @@ import {
   issueWorkProducts,
 } from "@paperclipai/db";
 import type { IssueWatchdog, IssueWatchdogSummary } from "@paperclipai/shared";
-import { conflict, notFound } from "../errors.js";
+import { conflict, HttpError, notFound } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
 import { logActivity } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
@@ -1627,24 +1627,43 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       sourceIssue,
       classification,
     });
-    const wake = deps.enqueueWakeup
-      ? await deps.enqueueWakeup(watchdog.watchdogAgentId, {
-        source: "automation",
-        triggerDetail: "system",
-        reason: "task_watchdog_stopped_subtree",
-        payload: context,
-        contextSnapshot: context,
-        idempotencyKey: taskWatchdogWakeIdempotencyKey(watchdog.id, classification.stopFingerprint),
-        requestedByActorType: "system",
-        requestedByActorId: null,
-      })
-      : null;
+    if (deps.enqueueWakeup) {
+      try {
+        const wake = await deps.enqueueWakeup(watchdog.watchdogAgentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "task_watchdog_stopped_subtree",
+          payload: context,
+          contextSnapshot: context,
+          idempotencyKey: taskWatchdogWakeIdempotencyKey(watchdog.id, classification.stopFingerprint),
+          requestedByActorType: "system",
+          requestedByActorId: null,
+        });
+        return {
+          state: "triggered" as const,
+          classification,
+          watchdogIssueId: watchdogIssue.id,
+          wakeupRunId: wake?.id ?? null,
+        };
+      } catch (err) {
+        // A watchdog whose agent is paused, terminated or awaiting approval cannot be
+        // woken. Skipping the wake is correct; letting the 409 escape aborts startup
+        // recovery and kills the server. Measured 2026-11-11 on stock 2026.1106.0: boot
+        // with paused seats present produced 52 x 409 "Agent is not invokable" and the
+        // process exited — the same crash loop that began 2026-11-03. The wake is retried
+        // by the next reconcile once the agent is invokable again.
+        if (err instanceof HttpError && err.status === 409 && /not invokable/i.test(err.message)) {
+          return { state: "skipped" as const, reason: "watchdog_agent_not_invokable" };
+        }
+        throw err;
+      }
+    }
 
     return {
       state: "triggered" as const,
       classification,
       watchdogIssueId: watchdogIssue.id,
-      wakeupRunId: wake?.id ?? null,
+      wakeupRunId: null,
     };
   }
 
