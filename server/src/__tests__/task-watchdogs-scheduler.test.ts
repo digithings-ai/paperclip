@@ -932,6 +932,26 @@ describeEmbeddedPostgres("task watchdog scheduler", () => {
     expect(result).toMatchObject({ checked: 0, triggered: 0 });
   });
 
+  // 2026-11-11: the pre-check. A paused watchdog agent must be skipped before any
+  // trigger state is written, otherwise the stop is recorded as handled and the wake
+  // is lost for good once the agent is resumed.
+  it("skips a paused watchdog agent before writing trigger state", async () => {
+    const companyId = await seedCompany();
+    const sourceId = await seedIssue(companyId, { identifier: "WDOG-PAUSED", status: "done" });
+    const agentId = await seedAgent(companyId, { status: "paused" });
+    const watchdog = await seedWatchdog(companyId, sourceId, agentId);
+    const { service, wakes } = createService();
+
+    const result = await service.reconcileTaskWatchdogs({ companyId });
+
+    expect(result).toMatchObject({ checked: 1, triggered: 0, skipped: 1 });
+    expect(wakes).toHaveLength(0);
+
+    const [row] = await db.select().from(issueWatchdogs).where(eq(issueWatchdogs.id, watchdog.id));
+    expect(row?.triggerCount).toBe(0);
+    expect(row?.lastTriggeredAt).toBeNull();
+  });
+
   // 2026-11-11: stock 2026.1106.0 aborted startup here. reconcileTaskWatchdogs ran during
   // boot with paused seats present, evaluateWatchdog called enqueueWakeup for a paused
   // watchdog agent, the queue threw 409 "Agent is not invokable in its current state" and

@@ -1583,6 +1583,26 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       };
     }
 
+    // A watchdog whose agent cannot be invoked must not write trigger state. The wake
+    // cannot happen, and recording one would let the next reconcile treat this stop as
+    // already handled, losing the wake permanently. Checked before anything is persisted.
+    // 2026-11-11: without this, startup with paused seats reached enqueueWakeup, which
+    // threw 409 "Agent is not invokable" and killed the server — the 2026-11-03 loop.
+    const [watchdogAgent] = await db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        reportsTo: agents.reportsTo,
+        status: agents.status,
+      })
+      .from(agents)
+      .where(eq(agents.id, watchdog.watchdogAgentId));
+    const invokability = await evaluateAgentInvokabilityFromDb(db, watchdogAgent ?? null);
+    if (!invokability.invokable) {
+      return { state: "skipped" as const, reason: "watchdog_agent_not_invokable" };
+    }
+
     const watchdogIssue = await ensureReusableWatchdogIssue({
       watchdog,
       sourceIssue,
@@ -1646,13 +1666,12 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           wakeupRunId: wake?.id ?? null,
         };
       } catch (err) {
-        // A watchdog whose agent is paused, terminated or awaiting approval cannot be
-        // woken. Skipping the wake is correct; letting the 409 escape aborts startup
-        // recovery and kills the server. Measured 2026-11-11 on stock 2026.1106.0: boot
-        // with paused seats present produced 52 x 409 "Agent is not invokable" and the
-        // process exited — the same crash loop that began 2026-11-03. The wake is retried
-        // by the next reconcile once the agent is invokable again.
-        if (err instanceof HttpError && err.status === 409 && /not invokable/i.test(err.message)) {
+        // Backstop for the race where the agent is paused between the invokability
+        // check above and the enqueue. Duck-typed rather than `instanceof HttpError`
+        // so a second copy of errors.js in a bundled payload cannot defeat it.
+        const status = (err as { status?: number } | null)?.status;
+        const message = String((err as { message?: unknown } | null)?.message ?? "");
+        if (status === 409 && /not invokable/i.test(message)) {
           return { state: "skipped" as const, reason: "watchdog_agent_not_invokable" };
         }
         throw err;
