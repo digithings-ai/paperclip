@@ -12,6 +12,8 @@ concurrency:
 
 jobs:
   refresh:
+    # This fork must not open lockfile-refresh pull requests.
+    if: github.repository == 'paperclipai/paperclip'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
